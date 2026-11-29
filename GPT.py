@@ -281,7 +281,7 @@ class MLP(nn.Module):
 class MoE(nn.Module):
     def __init__(self, config):
         super().__init__()
-        use_shared = config.ffn == "moe_shared"
+        use_shared = config.ffn == "moe-shared"
         self.top_k = 3 if use_shared else 2
         num_experts = 7 if use_shared else 4
         dense_width = 8*config.n_embed//3
@@ -293,13 +293,28 @@ class MoE(nn.Module):
         )
         self.shared_expert = SwiGLU(
             config, hidden_dim=expert_width) if use_shared else None
+        self.register_buffer(
+            "router_bias",
+            torch.zeros(num_experts, dtype=torch.float32)
+            if config.moe_balance == "bias" else None,
+        )
+
+    @torch.no_grad()
+    def update_router_bias(self, counts, rate):
+        loads = counts.float()
+        direction = (loads.mean()-loads).sign()
+        self.router_bias.add_(direction, alpha=rate)
 
     def forward(self, x, return_stats=False):
         flat = x.reshape(-1, x.size(-1))
         with torch.autocast(device_type=x.device.type, enabled=False):
             scores = F.linear(
                 flat.float(), self.router.weight.float()).sigmoid()
-            weights, expert_ids = scores.topk(self.top_k, dim=-1)
+            selection_scores = scores
+            if self.router_bias is not None:
+                selection_scores = scores+self.router_bias
+            expert_ids = selection_scores.topk(self.top_k, dim=-1).indices
+            weights = scores.gather(-1, expert_ids)
             weights = weights / \
                 weights.sum(dim=-1, keepdim=True).clamp_min(1e-8)
         out = torch.zeros_like(flat)
@@ -322,6 +337,8 @@ class MoE(nn.Module):
         selected = F.one_hot(expert_ids, num_classes=E).view(
             B, T, self.top_k, E)
         counts = selected.sum(dim=(1, 2))
+        if self.router_bias is not None:
+            return out, (scores.new_zeros(()), counts.sum(dim=0))
         f = counts.float()*(E/(T*self.top_k))
         probs = scores/scores.sum(dim=-1, keepdim=True).clamp_min(1e-8)
         P = probs.view(B, T, E).mean(dim=1)
@@ -401,6 +418,7 @@ class GPTConfig:
     dsa_index_dim: int = 32
     dsa_topk: int = 128
     ffn: str = "dense"
+    moe_balance: str = "aux"
 
 
 class GPT(nn.Module):
@@ -577,6 +595,9 @@ class DataLoaderLite:
 def parse_args():
     parser = argparse.ArgumentParser(
         description="Train the GPT baseline on WikiText-103")
+    parser.add_argument(
+        "--moe-balance", choices=("aux", "bias"), default="aux")
+    parser.add_argument("--moe-bias-update-rate", type=float, default=0.001)
     parser.add_argument("--n-layers", type=int, default=GPTConfig.n_layers)
     parser.add_argument("--n-embed", type=int, default=GPTConfig.n_embed)
     parser.add_argument("--n-head", type=int, default=GPTConfig.n_head)
@@ -610,6 +631,10 @@ def parse_args():
     parser.add_argument("--resume", type=str,
                         help="Resume training from a checkpoint.",)
     args = parser.parse_args()
+    if args.ffn == "dense" and args.moe_balance == "bias":
+        parser.error("--moe-balance bias requires a MoE FFN")
+    if not math.isfinite(args.moe_bias_update_rate) or args.moe_bias_update_rate < 0:
+        parser.error("--moe-bias-update-rate must be finite and nonnegative")
     if args.ffn != "dense" and args.attention == "gpt2":
         parser.error("MoE requires --attention mha, mla or dsa")
     if not math.isfinite(args.moe_balance_weight) or args.moe_balance_weight < 0:
@@ -730,6 +755,7 @@ def main():
         n_layers=args.n_layers,
         n_embed=args.n_embed,
         n_head=args.n_head,
+        moe_balance=args.moe_balance
     )).to(device)
     model = raw_model
     if os.environ.get("TORCH_COMPILE_DISABLE") != "1":
@@ -781,12 +807,17 @@ def main():
                     "Legacy checkpoint requires the original data_dir.")
         elif saved_manifest != manifest_sha256:
             raise ValueError("Dataset manifest differs from checkpoint.")
-        if args.ffn != "dense" and args.moe_balance_weight != saved_args["moe_balance_weight"]:
-            raise ValueError(
-                "Resume setting differs from checkpoint: moe_balance_weight")
         saved_model_config = asdict(GPTConfig(**checkpoint["config"]))
         if asdict(raw_model.config) != saved_model_config:
             raise ValueError("Model config differs from checkpoint.")
+        if args.ffn != "dense":
+            balance_key = (
+                "moe_bias_update_rate" if args.moe_balance == "bias"
+                else "moe_balance_weight")
+
+        if getattr(args, balance_key) != saved_args.get(balance_key):
+            raise ValueError(
+                f"Resume setting differs from checkpoint: {balance_key}")
         start_step = checkpoint["completed_steps"]
         if not 0 <= start_step < max_steps:
             raise ValueError(
@@ -893,6 +924,12 @@ def main():
         for param_group in optimizer.param_groups:
             param_group['lr'] = lr
         optimizer.step()
+        if args.moe_balance == "bias":
+            for block, layer_counts in zip(
+                raw_model.transformer.h, moe_counts_accum, strict=True
+            ):
+                block.mlp.update_router_bias(
+                    layer_counts, args.moe_bias_update_rate)
         if device_type == "cuda":
             torch.cuda.synchronize()
         t1 = time.time()
