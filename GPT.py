@@ -281,15 +281,18 @@ class MLP(nn.Module):
 class MoE(nn.Module):
     def __init__(self, config):
         super().__init__()
-        self.top_k = 2
-        num_experts = 4
+        use_shared = config.ffn == "moe_shared"
+        self.top_k = 3 if use_shared else 2
+        num_experts = 7 if use_shared else 4
         dense_width = 8*config.n_embed//3
-        expert_width = dense_width//self.top_k
+        expert_width = dense_width//(self.top_k+int(use_shared))
         self.router = nn.Linear(config.n_embed, num_experts, bias=False)
         self.experts = nn.ModuleList(
             SwiGLU(config, hidden_dim=expert_width)
             for _ in range(num_experts)
         )
+        self.shared_expert = SwiGLU(
+            config, hidden_dim=expert_width) if use_shared else None
 
     def forward(self, x, return_stats=False):
         flat = x.reshape(-1, x.size(-1))
@@ -308,6 +311,9 @@ class MoE(nn.Module):
             token_weights = weights[token_ids, slot_ids].unsqueeze(-1)
             weighted_out = (expert_out.float()*token_weights).to(out.dtype)
             out.index_add_(0, token_ids, weighted_out)
+        if self.shared_expert is not None:
+            out = out + self.shared_expert(flat).to(x.device)
+
         out = out.reshape_as(x)
         if not return_stats:
             return out
@@ -356,7 +362,7 @@ class Block(nn.Module):
         self.ln_1 = norm(config.n_embed)
         self.attn = CausalSelfAttention(config)
         self.ln_2 = norm(config.n_embed)
-        if config.ffn == "moe":
+        if config.ffn in ("moe", "moe-shared"):
             if use_gpt2:
                 raise ValueError(
                     "MoE requires the modern transformer backbone")
@@ -574,7 +580,8 @@ def parse_args():
     parser.add_argument("--n-layers", type=int, default=GPTConfig.n_layers)
     parser.add_argument("--n-embed", type=int, default=GPTConfig.n_embed)
     parser.add_argument("--n-head", type=int, default=GPTConfig.n_head)
-    parser.add_argument("--ffn", choices=("dense", "moe"), default="dense")
+    parser.add_argument("--ffn", choices=("dense", "moe",
+                        "moe-shared"), default="dense")
     parser.add_argument("--moe-balance-weight", type=float, default=0.003)
     parser.add_argument("--data-dir", default=DATA_DIRS["wikitext"],
                         help="Shard directory, relative to the project or absolute")
@@ -603,8 +610,8 @@ def parse_args():
     parser.add_argument("--resume", type=str,
                         help="Resume training from a checkpoint.",)
     args = parser.parse_args()
-    if args.ffn == "moe" and args.attention == "gpt2":
-        parser.error("--ffn moe requires the modern transformer backbone")
+    if args.ffn != "dense" and args.attention == "gpt2":
+        parser.error("MoE requires --attention mha, mla or dsa")
     if not math.isfinite(args.moe_balance_weight) or args.moe_balance_weight < 0:
         parser.error("--moe-balance-weight must be finite and nonnegative")
     if args.total_batch_size <= 0 or (args.train_tokens is not None and args.train_tokens <= 0):
@@ -729,7 +736,7 @@ def main():
         model = torch.compile(model)
     if ddp:
         model = DDP(model, device_ids=[ddp_local_rank],
-                    find_unused_parameters=args.ffn == "moe",)
+                    find_unused_parameters=args.ffn != "dense",)
 
     max_steps = args.max_steps
     max_lr = args.max_lr
@@ -774,7 +781,7 @@ def main():
                     "Legacy checkpoint requires the original data_dir.")
         elif saved_manifest != manifest_sha256:
             raise ValueError("Dataset manifest differs from checkpoint.")
-        if args.ffn == "moe" and args.moe_balance_weight != saved_args["moe_balance_weigt"]:
+        if args.ffn != "dense" and args.moe_balance_weight != saved_args["moe_balance_weight"]:
             raise ValueError(
                 "Resume setting differs from checkpoint: moe_balance_weight")
         saved_model_config = asdict(GPTConfig(**checkpoint["config"]))
