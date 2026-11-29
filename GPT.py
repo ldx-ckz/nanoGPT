@@ -338,12 +338,12 @@ class MoE(nn.Module):
             B, T, self.top_k, E)
         counts = selected.sum(dim=(1, 2))
         if self.router_bias is not None:
-            return out, (scores.new_zeros(()), counts.sum(dim=0))
+            return out, (scores.new_zeros(()), counts)
         f = counts.float()*(E/(T*self.top_k))
         probs = scores/scores.sum(dim=-1, keepdim=True).clamp_min(1e-8)
         P = probs.view(B, T, E).mean(dim=1)
         balance_loss = (f*P).sum(dim=-1).mean()
-        return out, (balance_loss, counts.sum(dim=0))
+        return out, (balance_loss, counts)
 
 
 class GPT2MLP(nn.Module):
@@ -852,7 +852,6 @@ def main():
             f"planned updates: {max_steps}; planned training tokens: {max_steps * total_batch_size:,}")
         log_path = Path(log_file)
         if args.resume and log_path.is_file():
-            # Discard log entries after the checkpoint before replaying those steps.
             lines = log_path.read_text(
                 encoding="utf-8").splitlines(keepends=True)
             log_path.write_text(
@@ -894,6 +893,7 @@ def main():
         index_loss_accum = torch.zeros((), device=device)
         moe_loss_accum = torch.zeros((), device=device)
         moe_counts_accum = None
+        moe_seq_load_accum = torch.zeros((), device=device)
         for micro_step in range(grad_accum_steps):
             x, y = train_loader.next_batch()
             x, y = x.to(device), y.to(device)
@@ -907,6 +907,10 @@ def main():
                     index_loss+args.moe_balance_weight*moe_loss
             if counts is not None:
                 moe_loss_accum += moe_loss.detach()/grad_accum_steps
+                seq_loads = counts.float()
+                seq_ratios = seq_loads.amax(dim=-1)/seq_loads.mean(dim=-1)
+                moe_seq_load_accum += seq_ratios.mean()/grad_accum_steps
+                counts = counts.sum(dim=1)
                 if moe_counts_accum is None:
                     moe_counts_accum = torch.zeros_like(counts)
                 moe_counts_accum += counts
@@ -919,6 +923,7 @@ def main():
             if moe_counts_accum is not None:
                 dist.all_reduce(moe_loss_accum, op=dist.ReduceOp.AVG)
                 dist.all_reduce(moe_counts_accum, op=dist.ReduceOp.SUM)
+                dist.all_reduce(moe_seq_load_accum, op=dist.ReduceOp.AVG)
         norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         lr = get_lr(step)
         for param_group in optimizer.param_groups:
@@ -942,11 +947,14 @@ def main():
             with open(log_file, "a") as f:
                 f.write(f"{step} train {loss_accum.item():.6f}\n")
                 f.write(f"{step} index_kl {index_loss_accum.item():.6f}\n")
+                f.write(f"{step} step_seconds {dt:.6f}\n")
                 if moe_counts_accum is not None:
                     loads = moe_counts_accum.float()
                     ratios = loads.amax(dim=-1)/loads.mean(dim=-1)
                     f.write(f"{step} moe_aux {moe_loss_accum.item():.6f}\n")
                     f.write(f"{step} moe_max_load {ratios.max().item():.6f}\n")
+                    f.write(
+                        f"{step} moe_seq_load {moe_seq_load_accum.item():.6f}\n")
 
         if (step + 1) % args.checkpoint_interval == 0 or last_step:
             rng_states = collect_rng_states(device, ddp)
@@ -969,6 +977,14 @@ def main():
                 torch.save(checkpoint, temporary_path)
                 os.replace(temporary_path, checkpoints_path)
                 print(f"saved checkpoint: {checkpoints_path}")
+
+    if device_type == "cuda":
+        peak_bytes = torch.tensor(
+            torch.cuda.max_memory_allocated(device), device=device)
+        if ddp:
+            dist.all_reduce(peak_bytes, op=dist.ReduceOp.MAX)
+        if master_process:
+            print(f"peak_cuda_allocated_bytes={peak_bytes.item()}")
 
     if ddp:
         destroy_process_group()

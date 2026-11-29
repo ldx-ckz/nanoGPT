@@ -22,8 +22,10 @@ def main():
     )
     parser.add_argument("--split", choices=("val", "test"), default="val")
     parser.add_argument("--seq-len", type=int, default=1024)
-    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    parser.add_argument("--precision", choices=("fp32", "bf16"), default="fp32")
+    parser.add_argument(
+        "--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument(
+        "--precision", choices=("fp32", "bf16"), default="fp32")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
 
@@ -43,7 +45,12 @@ def main():
     if tokens.numel() != split["tokens"] or tokens.numel() < 2:
         parser.error("Split token count differs from manifest or is below 2.")
 
-    checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+    checkpoint = torch.load(
+        args.checkpoint, map_location="cpu", weights_only=True)
+    manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+    saved_manifest = checkpoint.get("manifest_sha256")
+    if saved_manifest is not None and saved_manifest != manifest_sha256:
+        parser.error("Evaluation dataset manifest differs from checkpoint.")
     model = load_checkpoint_model(checkpoint, device)
     if not 1 <= args.seq_len <= model.config.block_size:
         parser.error("Require 1 <= seq-len <= checkpoint block_size.")
@@ -63,13 +70,16 @@ def main():
                 enabled=args.precision == "bf16",
             ):
                 logits, _, _ = model(x, dsa_sparse=True)
-            nll_sum += F.cross_entropy(logits[0].float(), targets, reduction="sum").item()
+            nll_sum += F.cross_entropy(logits[0].float(),
+                                       targets, reduction="sum").item()
             evaluated_tokens += targets.numel()
 
     mean_nll = nll_sum / evaluated_tokens
     result = {
         "checkpoint": str(args.checkpoint.resolve()),
         "attention": model.config.attention,
+        "ffn": model.config.ffn,
+        "moe_balance": model.config.moe_balance if model.config.ffn != "dense" else None,
         "completed_steps": completed_steps,
         "trained_tokens": trained_tokens,
         "dataset": manifest["dataset"],
