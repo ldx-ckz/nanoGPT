@@ -250,11 +250,12 @@ class CausalSelfAttention(nn.Module):
 
 
 class SwiGLU(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, hidden_dim=None):
         super().__init__()
 
         dim = config.n_embed
-        hidden_dim = 8 * dim // 3
+        if hidden_dim is None:
+            hidden_dim = 8 * dim // 3
 
         self.gate_proj = nn.Linear(dim, hidden_dim, bias=False)
         self.up_proj = nn.Linear(dim, hidden_dim, bias=False)
@@ -275,6 +276,39 @@ class MLP(nn.Module):
 
     def forward(self, x):
         return self.swg(x)
+
+
+class MoE(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.top_k = 2
+        num_experts = 4
+        dense_width = 8*config.n_embed//3
+        expert_width = dense_width//self.top_k
+        self.router = nn.Linear(config.n_embed, num_experts, bias=False)
+        self.experts = nn.ModuleList(
+            SwiGLU(config, hidden_dim=expert_width)
+            for _ in range(num_experts)
+        )
+
+    def forward(self, x):
+        flat = x.reshape(-1, x.size(-1))
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            scores = F.linear(
+                flat.float(), self.router.weight.float()).sigmoid()
+            weights, expert_ids = scores.topk(self.top_k, dim=-1)
+            weights = weights / \
+                weights.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+        out = torch.zeros_like(flat)
+        for expert_id, expert in enumerate(self.experts):
+            token_ids, slot_ids = torch.where(expert_ids == expert_id)
+            if token_ids.numel() == 0:
+                continue
+            expert_out = expert(flat[token_ids])
+            token_weights = weights[token_ids, slot_ids].unsqueeze(-1)
+            weighted_out = (expert_out.float()*token_weights).to(out.dtype)
+            out.index_add_(0, token_ids, weighted_out)
+        return out.reshape_as(x)
 
 
 class GPT2MLP(nn.Module):
@@ -310,7 +344,15 @@ class Block(nn.Module):
         self.ln_1 = norm(config.n_embed)
         self.attn = CausalSelfAttention(config)
         self.ln_2 = norm(config.n_embed)
-        self.mlp = GPT2MLP(config) if use_gpt2 else MLP(config)
+        if config.ffn == "moe":
+            if use_gpt2:
+                raise ValueError(
+                    "MoE requires the modern transformer backbone")
+            self.mlp = MoE(config)
+        elif config.ffn == "dense":
+            self.mlp = GPT2MLP(config) if use_gpt2 else MLP(config)
+        else:
+            raise ValueError(f"Unknown FFN type: {config.ffn}")
 
     def forward(self, x, past_kv=None, use_cache=False, dsa_sparse=True, return_aux_loss=False):
         attn_out, new_cache, aux_loss = self.attn(
@@ -334,6 +376,7 @@ class GPTConfig:
     dsa_index_heads: int = 2
     dsa_index_dim: int = 32
     dsa_topk: int = 128
+    ffn: str = "dense"
 
 
 class GPT(nn.Module):
