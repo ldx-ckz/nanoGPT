@@ -291,7 +291,7 @@ class MoE(nn.Module):
             for _ in range(num_experts)
         )
 
-    def forward(self, x):
+    def forward(self, x, return_stats=False):
         flat = x.reshape(-1, x.size(-1))
         with torch.autocast(device_type=x.device.type, enabled=False):
             scores = F.linear(
@@ -308,7 +308,19 @@ class MoE(nn.Module):
             token_weights = weights[token_ids, slot_ids].unsqueeze(-1)
             weighted_out = (expert_out.float()*token_weights).to(out.dtype)
             out.index_add_(0, token_ids, weighted_out)
-        return out.reshape_as(x)
+        out = out.reshape_as(x)
+        if not return_stats:
+            return out
+        B, T, _ = x.size()
+        E = scores.size(-1)
+        selected = F.one_hot(expert_ids, num_classes=E).view(
+            B, T, self.top_k, E)
+        counts = selected.sum(dim=(1, 2))
+        f = counts.float()*(E/(T*self.top_k))
+        probs = scores/scores.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+        P = probs.view(B, T, E).mean(dim=1)
+        balance_loss = (f*P).sum(dim=-1).mean()
+        return out, (balance_loss, counts.sum(dim=0))
 
 
 class GPT2MLP(nn.Module):
@@ -354,17 +366,23 @@ class Block(nn.Module):
         else:
             raise ValueError(f"Unknown FFN type: {config.ffn}")
 
-    def forward(self, x, past_kv=None, use_cache=False, dsa_sparse=True, return_aux_loss=False):
+    def forward(self, x, past_kv=None, use_cache=False, dsa_sparse=True, return_aux_loss=False, return_moe_stats=False):
         attn_out, new_cache, aux_loss = self.attn(
             self.ln_1(x), past_kv=past_kv, use_cache=use_cache,
             dsa_sparse=dsa_sparse, return_aux_loss=return_aux_loss)
         x = x + attn_out
-        x = x + self.mlp(self.ln_2(x))
-        return x, new_cache, aux_loss
+        ffn_input = self.ln_2(x)
+        moe_stats = None
+        if return_moe_stats and isinstance(self.mlp, MoE):
+            ffn_out, moe_stats = self.mlp(ffn_input, return_stats=True)
+        else:
+            ffn_out = self.mlp(ffn_input)
+        return x+ffn_out, new_cache, aux_loss, moe_stats
 
 
 @dataclass
 class GPTConfig:
+
     block_size: int = 1024
     vocab_size: int = 50257
     n_layers: int = 12
@@ -410,7 +428,7 @@ class GPT(nn.Module):
         elif isinstance(module, nn.Embedding):
             torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
-    def forward(self, idx, targets=None, past_kv=None, use_cache=False, dsa_sparse=True, return_aux_loss=False):
+    def forward(self, idx, targets=None, past_kv=None, use_cache=False, dsa_sparse=True, return_aux_loss=False, return_moe_stats=False):
         B, T = idx.size()
         n_layers = len(self.transformer.h)
         if past_kv is None:
@@ -432,11 +450,16 @@ class GPT(nn.Module):
             pos = torch.arange(past_len, past_len+T, device=idx.device)
             x += self.transformer.wpe(pos)
         new_past_kv = [] if use_cache else None
+        moe_losses, moe_counts = [], []
         aux_loss = x.new_zeros((), dtype=torch.float32)
         for layer_idx, block in enumerate(self.transformer.h):
-            x, layer_cache, layer_aux = block(
-                x, past_kv=past_kv[layer_idx], use_cache=use_cache, dsa_sparse=dsa_sparse, return_aux_loss=return_aux_loss,)
+            x, layer_cache, layer_aux, layer_moe = block(
+                x, past_kv=past_kv[layer_idx], use_cache=use_cache, dsa_sparse=dsa_sparse, return_aux_loss=return_aux_loss, return_moe_stats=return_moe_stats,)
             aux_loss += layer_aux
+            if layer_moe is not None:
+                layer_balance, layer_counts = layer_moe
+                moe_losses.append(layer_balance)
+                moe_counts.append(layer_counts)
             if use_cache:
                 new_past_kv.append(layer_cache)
         x = self.transformer.ln_f(x)
@@ -445,6 +468,11 @@ class GPT(nn.Module):
         if targets is not None:
             loss = F.cross_entropy(
                 logits.view(-1, logits.size(-1)), targets.view(-1))
+        if return_moe_stats:
+            balance_loss = torch.stack(moe_losses).mean(
+            ) if moe_losses else aux_loss.new_zeros(())
+            counts = torch.stack(moe_counts) if moe_counts else None
+            return logits, loss, new_past_kv, aux_loss / n_layers, balance_loss, counts
         if return_aux_loss:
             return logits, loss, new_past_kv, aux_loss / n_layers
         return logits, loss, new_past_kv
@@ -543,6 +571,11 @@ class DataLoaderLite:
 def parse_args():
     parser = argparse.ArgumentParser(
         description="Train the GPT baseline on WikiText-103")
+    parser.add_argument("--n-layers", type=int, default=GPTConfig.n_layers)
+    parser.add_argument("--n-embed", type=int, default=GPTConfig.n_embed)
+    parser.add_argument("--n-head", type=int, default=GPTConfig.n_head)
+    parser.add_argument("--ffn", choices=("dense", "moe"), default="dense")
+    parser.add_argument("--moe-balance-weight", type=float, default=0.003)
     parser.add_argument("--data-dir", default=DATA_DIRS["wikitext"],
                         help="Shard directory, relative to the project or absolute")
     parser.add_argument("--batch-size", type=int,
@@ -570,6 +603,10 @@ def parse_args():
     parser.add_argument("--resume", type=str,
                         help="Resume training from a checkpoint.",)
     args = parser.parse_args()
+    if args.ffn == "moe" and args.attention == "gpt2":
+        parser.error("--ffn moe requires the modern transformer backbone")
+    if not math.isfinite(args.moe_balance_weight) or args.moe_balance_weight < 0:
+        parser.error("--moe-balance-weight must be finite and nonnegative")
     if args.total_batch_size <= 0 or (args.train_tokens is not None and args.train_tokens <= 0):
         parser.error("Global batch size and token budget must be positive")
     if args.max_steps is None:
@@ -609,11 +646,13 @@ def collect_rng_states(device, distributed):
 
 def checkpoint_rng_state(checkpoint, rank, world_size):
     if checkpoint.get("world_size") != world_size:
-        raise ValueError("Resume requires the same world_size as the checkpoint.")
+        raise ValueError(
+            "Resume requires the same world_size as the checkpoint.")
     if "rng_states" in checkpoint:
         states = checkpoint["rng_states"]
         if len(states) != world_size:
-            raise ValueError("Checkpoint RNG state count does not match world_size.")
+            raise ValueError(
+                "Checkpoint RNG state count does not match world_size.")
         return states[rank]
     if world_size == 1:
         return checkpoint
@@ -677,13 +716,20 @@ def main():
     torch.set_float32_matmul_precision('high')
 
     raw_model = GPT(GPTConfig(
-        vocab_size=50304, attention=args.attention, dsa_topk=args.dsa_topk,
+        vocab_size=50304,
+        attention=args.attention,
+        dsa_topk=args.dsa_topk,
+        ffn=args.ffn,
+        n_layers=args.n_layers,
+        n_embed=args.n_embed,
+        n_head=args.n_head,
     )).to(device)
     model = raw_model
     if os.environ.get("TORCH_COMPILE_DISABLE") != "1":
         model = torch.compile(model)
     if ddp:
-        model = DDP(model, device_ids=[ddp_local_rank])
+        model = DDP(model, device_ids=[ddp_local_rank],
+                    find_unused_parameters=args.ffn == "moe",)
 
     max_steps = args.max_steps
     max_lr = args.max_lr
@@ -724,10 +770,15 @@ def main():
         saved_manifest = checkpoint.get("manifest_sha256")
         if saved_manifest is None:
             if args.data_dir != saved_args["data_dir"]:
-                raise ValueError("Legacy checkpoint requires the original data_dir.")
+                raise ValueError(
+                    "Legacy checkpoint requires the original data_dir.")
         elif saved_manifest != manifest_sha256:
             raise ValueError("Dataset manifest differs from checkpoint.")
-        if asdict(raw_model.config) != checkpoint["config"]:
+        if args.ffn == "moe" and args.moe_balance_weight != saved_args["moe_balance_weigt"]:
+            raise ValueError(
+                "Resume setting differs from checkpoint: moe_balance_weight")
+        saved_model_config = asdict(GPTConfig(**checkpoint["config"]))
+        if asdict(raw_model.config) != saved_model_config:
             raise ValueError("Model config differs from checkpoint.")
         start_step = checkpoint["completed_steps"]
         if not 0 <= start_step < max_steps:
@@ -764,9 +815,11 @@ def main():
         log_path = Path(log_file)
         if args.resume and log_path.is_file():
             # Discard log entries after the checkpoint before replaying those steps.
-            lines = log_path.read_text(encoding="utf-8").splitlines(keepends=True)
+            lines = log_path.read_text(
+                encoding="utf-8").splitlines(keepends=True)
             log_path.write_text(
-                "".join(line for line in lines if line.strip() and int(line.split()[0]) < start_step),
+                "".join(line for line in lines if line.strip()
+                        and int(line.split()[0]) < start_step),
                 encoding="utf-8",
             )
         else:
@@ -801,6 +854,8 @@ def main():
         optimizer.zero_grad()
         loss_accum = 0.0
         index_loss_accum = torch.zeros((), device=device)
+        moe_loss_accum = torch.zeros((), device=device)
+        moe_counts_accum = None
         for micro_step in range(grad_accum_steps):
             x, y = train_loader.next_batch()
             x, y = x.to(device), y.to(device)
@@ -808,15 +863,24 @@ def main():
                 model.require_backward_grad_sync = (
                     micro_step == grad_accum_steps-1)
             with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
-                logits, ce_loss, _, index_loss = model(
-                    x, y, dsa_sparse=dsa_sparse, return_aux_loss=True)
-                total_loss = ce_loss+args.dsa_loss_weight*index_loss
+                _, ce_loss, _, index_loss, moe_loss, counts = model(
+                    x, y, dsa_sparse=dsa_sparse, return_aux_loss=True, return_moe_stats=True,)
+                total_loss = ce_loss+args.dsa_loss_weight * \
+                    index_loss+args.moe_balance_weight*moe_loss
+            if counts is not None:
+                moe_loss_accum += moe_loss.detach()/grad_accum_steps
+                if moe_counts_accum is None:
+                    moe_counts_accum = torch.zeros_like(counts)
+                moe_counts_accum += counts
             loss_accum += ce_loss.detach()/grad_accum_steps
             index_loss_accum += index_loss.detach()/grad_accum_steps
             (total_loss / grad_accum_steps).backward()
         if ddp:
             dist.all_reduce(loss_accum, op=dist.ReduceOp.AVG)
             dist.all_reduce(index_loss_accum, op=dist.ReduceOp.AVG)
+            if moe_counts_accum is not None:
+                dist.all_reduce(moe_loss_accum, op=dist.ReduceOp.AVG)
+                dist.all_reduce(moe_counts_accum, op=dist.ReduceOp.SUM)
         norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         lr = get_lr(step)
         for param_group in optimizer.param_groups:
@@ -834,6 +898,11 @@ def main():
             with open(log_file, "a") as f:
                 f.write(f"{step} train {loss_accum.item():.6f}\n")
                 f.write(f"{step} index_kl {index_loss_accum.item():.6f}\n")
+                if moe_counts_accum is not None:
+                    loads = moe_counts_accum.float()
+                    ratios = loads.amax(dim=-1)/loads.mean(dim=-1)
+                    f.write(f"{step} moe_aux {moe_loss_accum.item():.6f}\n")
+                    f.write(f"{step} moe_max_load {ratios.max().item():.6f}\n")
 
         if (step + 1) % args.checkpoint_interval == 0 or last_step:
             rng_states = collect_rng_states(device, ddp)
