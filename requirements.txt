@@ -8,3 +8,4 @@ transformers==4.40.2
 huggingface-hub==0.36.2
 # Compatible with the cloud image's NumPy 1.26 and Python 3.11.
 pyarrow==21.0.0
+matplotlib>=3.8

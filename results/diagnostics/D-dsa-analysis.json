@@ -1,0 +1,72 @@
+{
+  "total_parameters": 115351296,
+  "active_parameters": 115351296,
+  "router_parameters": 0,
+  "shared_parameters": 0,
+  "ffn_linear_flops_per_token": 113246208,
+  "windows": 4,
+  "length": 1024,
+  "routing": [],
+  "selection": [
+    {
+      "mass": 0.21651946008205414,
+      "recall": 0.8515625,
+      "fraction": 0.125
+    },
+    {
+      "mass": 0.31784766912460327,
+      "recall": 0.849609375,
+      "fraction": 0.125
+    },
+    {
+      "mass": 0.4029110074043274,
+      "recall": 0.837890625,
+      "fraction": 0.125
+    },
+    {
+      "mass": 0.42895039916038513,
+      "recall": 0.8125,
+      "fraction": 0.125
+    },
+    {
+      "mass": 0.3915241062641144,
+      "recall": 0.865234375,
+      "fraction": 0.125
+    },
+    {
+      "mass": 0.607452929019928,
+      "recall": 0.771484375,
+      "fraction": 0.125
+    },
+    {
+      "mass": 0.4416581988334656,
+      "recall": 0.787109375,
+      "fraction": 0.125
+    },
+    {
+      "mass": 0.546951413154602,
+      "recall": 0.8515625,
+      "fraction": 0.125
+    },
+    {
+      "mass": 0.7677798271179199,
+      "recall": 0.80078125,
+      "fraction": 0.125
+    },
+    {
+      "mass": 0.8670496940612793,
+      "recall": 0.82421875,
+      "fraction": 0.125
+    },
+    {
+      "mass": 0.901237964630127,
+      "recall": 0.796875,
+      "fraction": 0.125
+    },
+    {
+      "mass": 0.8890703916549683,
+      "recall": 0.82421875,
+      "fraction": 0.125
+    }
+  ]
+}

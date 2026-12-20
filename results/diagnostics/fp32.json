@@ -1,0 +1,30 @@
+{
+  "A-gpt2": {
+    "max_abs": 3.814697265625e-06,
+    "mean_abs": 5.490473427016695e-07,
+    "same_top1": true,
+    "full_margin": 0.17836380004882812,
+    "cached_margin": 0.17836380004882812
+  },
+  "B-mha": {
+    "max_abs": 3.814697265625e-06,
+    "mean_abs": 7.085791935423913e-07,
+    "same_top1": true,
+    "full_margin": 1.278029441833496,
+    "cached_margin": 1.278031349182129
+  },
+  "C-mla": {
+    "max_abs": 3.814697265625e-06,
+    "mean_abs": 7.058368396428705e-07,
+    "same_top1": true,
+    "full_margin": 0.9474067687988281,
+    "cached_margin": 0.9474086761474609
+  },
+  "D-dsa": {
+    "max_abs": 4.76837158203125e-06,
+    "mean_abs": 6.807214845139242e-07,
+    "same_top1": true,
+    "full_margin": 0.9059085845947266,
+    "cached_margin": 0.9059085845947266
+  }
+}

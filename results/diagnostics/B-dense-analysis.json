@@ -1,0 +1,11 @@
+{
+  "total_parameters": 123587328,
+  "active_parameters": 123587328,
+  "router_parameters": 0,
+  "shared_parameters": 0,
+  "ffn_linear_flops_per_token": 113246208,
+  "windows": 4,
+  "length": 1024,
+  "routing": [],
+  "selection": []
+}
