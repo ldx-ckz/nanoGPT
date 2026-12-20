@@ -31,16 +31,18 @@ def synchronize(device):
 
 
 @torch.inference_mode()
-def generate(model, prompt, new_tokens, use_cache, precision="fp32"):
+def generate(model, prompt, new_tokens, use_cache, precision="fp32", cache_mode="static"):
     """Fixed-length greedy decoding; timings exclude tokenization and file I/O."""
     model.eval()
     device = prompt.device
-    if prompt.ndim != 2 or prompt.shape[0] != 1 or prompt.shape[1] < 1:
-        raise ValueError("Use one nonempty prompt, shape [1, prompt_tokens]")
+    if prompt.ndim != 2 or prompt.shape[0] < 1 or prompt.shape[1] < 1:
+        raise ValueError("Use nonempty prompts [batch, prompt_tokens]")
     if new_tokens < 1 or prompt.shape[1] + new_tokens > model.config.block_size:
         raise ValueError("Prompt plus new tokens must fit model block_size")
     sequence = prompt.clone()
     cache = None
+    if use_cache and cache_mode != "dynamic":
+        cache = model.static_cache(prompt.size(1)+new_tokens-1, absorb=cache_mode == "static")
     steps = []
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
@@ -48,12 +50,12 @@ def generate(model, prompt, new_tokens, use_cache, precision="fp32"):
     started = time.perf_counter()
     for step in range(new_tokens):
         inputs = sequence[:, -
-                          1:] if use_cache and cache is not None else sequence
+                          1:] if use_cache and step else sequence
         t0 = time.perf_counter()
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16,
                             enabled=precision == "bf16"):
             logits, _, cache = model(inputs, past_kv=cache if use_cache else None,
-                                     use_cache=use_cache)
+                                     use_cache=use_cache, last_only=True)
         # The padded training vocabulary has extra rows without GPT-2 token IDs.
         next_token = logits[:, -1,
                             :min(50257, model.config.vocab_size)].argmax(-1, keepdim=True)
@@ -68,28 +70,30 @@ def generate(model, prompt, new_tokens, use_cache, precision="fp32"):
     decode_seconds = sum(item["seconds"] for item in steps[1:])
     cache_bytes = sum(t.numel() * t.element_size()
                       for pair in cache for t in pair) if cache else 0
-    return {"use_cache": use_cache, "prompt_tokens": prompt.shape[1], "new_tokens": new_tokens,
-            "seconds": total, "tokens_per_second": new_tokens / total,
+    reserved = sum(t.nbytes for layer in cache for t in layer.buffers) if cache and cache_mode != "dynamic" else cache_bytes
+    return {"use_cache": use_cache, "cache_mode": cache_mode if use_cache else "none",
+            "reserved_cache_bytes": reserved, "batch_size": prompt.size(0), "prompt_tokens": prompt.shape[1], "new_tokens": new_tokens,
+            "seconds": total, "tokens_per_second": prompt.size(0)*new_tokens / total,
             "ttft_ms": steps[0]["seconds"] * 1000,
             "decode_ms_per_token": decode_seconds * 1000 / (new_tokens - 1) if new_tokens > 1 else None,
-            "decode_tokens_per_second": (new_tokens - 1) / decode_seconds if new_tokens > 1 else None,
+            "decode_tokens_per_second": prompt.size(0)*(new_tokens - 1) / decode_seconds if new_tokens > 1 else None,
             "forward_tokens": sum(item["forward_tokens"] for item in steps),
             "logical_cache_bytes": cache_bytes,
             "peak_allocated_bytes": torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None,
-            "token_ids": sequence[0].tolist(), "steps": steps}
+            "token_ids": sequence[0].tolist() if sequence.size(0)==1 else sequence.tolist(), "steps": steps}
 
 
-def benchmark(model, prompt, new_tokens, repeats=3, warmup=1, precision="fp32"):
+def benchmark(model, prompt, new_tokens, repeats=3, warmup=1, precision="fp32", cache_mode="static"):
     if repeats < 1 or warmup < 0:
         raise ValueError("Require repeats >= 1 and warmup >= 0")
     for _ in range(warmup):
         for cache in (False, True):
-            generate(model, prompt, new_tokens, cache, precision)
+            generate(model, prompt, new_tokens, cache, precision, cache_mode)
     runs = []
     for repeat in range(repeats):
         # Alternate order to reduce warmup/order effects.
         for cache in ((False, True) if repeat % 2 == 0 else (True, False)):
-            result = generate(model, prompt, new_tokens, cache, precision)
+            result = generate(model, prompt, new_tokens, cache, precision, cache_mode)
             result["repeat"] = repeat + 1
             runs.append(result)
     modes = {}
@@ -99,7 +103,7 @@ def benchmark(model, prompt, new_tokens, repeats=3, warmup=1, precision="fp32"):
                        if selected[0][key] is not None else None
                        for key in ("seconds", "tokens_per_second", "ttft_ms", "decode_ms_per_token",
                                    "decode_tokens_per_second", "forward_tokens", "logical_cache_bytes",
-                                   "peak_allocated_bytes")}
+                                   "peak_allocated_bytes", "reserved_cache_bytes")}
     reference = runs[0]["token_ids"]
     return {"precision": precision, "repeats": repeats, "warmup_per_mode": warmup,
             "prompt_tokens": prompt.shape[1], "new_tokens": new_tokens,
@@ -120,6 +124,7 @@ def main():
     parser.add_argument(
         "--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--precision", choices=("fp32", "bf16"))
+    parser.add_argument("--cache-mode", choices=("dynamic", "static", "expanded"), default="static")
     parser.add_argument("--output-dir", type=Path)
     args = parser.parse_args()
     dataset = args.dataset or "wikitext"
@@ -159,7 +164,7 @@ def main():
             "Require positive max-new-tokens/repeats and nonnegative warmup")
     prompt = torch.tensor([ids], dtype=torch.long, device=device)
     result = benchmark(model, prompt, args.max_new_tokens,
-                       args.repeats, args.warmup, precision)
+                       args.repeats, args.warmup, precision, args.cache_mode)
     result.update(dataset=dataset, checkpoint=str(checkpoint_path.resolve()), prompt=args.prompt,
                   device=str(device), device_name=torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
                   torch_version=str(torch.__version__))

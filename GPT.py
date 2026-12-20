@@ -2,6 +2,7 @@ from torch.distributed import init_process_group, destroy_process_group
 import argparse
 import hashlib
 import shutil
+from kv_cache import LayerCache, append_kv, stable_topk
 from checkpoint import atomic_save, inference_state, prune_checkpoints
 from bisect import bisect_right
 import json
@@ -80,7 +81,7 @@ class DSAIndexer(nn.Module):
         self.weight_proj = nn.Linear(config.n_embed, self.n_head, bias=False)
         self.rope = RoPE(config, head_dim=self.rope_dim)
 
-    def forward(self, x, past_key=None, offset=0):
+    def forward(self, x, past_kv=None, offset=0):
         x = x.detach()
         B, T, _ = x.size()
         q = self.q_proj(x).view(B, T, self.n_head,
@@ -94,8 +95,7 @@ class DSAIndexer(nn.Module):
             self.rope(k[..., :self.rope_dim], offset=offset),
             k[..., self.rope_dim:]
         ), dim=-1)
-        if past_key is not None:
-            k = torch.cat((past_key, k), dim=-2)
+        k = append_kv(past_kv, 2, k, offset)
         weights = self.weight_proj(x).transpose(1, 2).unsqueeze(-1)
         with torch.autocast(device_type=x.device.type, enabled=False):
             similarity = q.float()@k.float().transpose(-2, -1)
@@ -140,7 +140,7 @@ class CausalSelfAttention(nn.Module):
         self.rope = None if self.use_gpt2 else RoPE(
             config, head_dim=self.rope_dim if self.use_mla else None)
 
-    def _mla_qkv(self, x, past_kv, past_len, use_cache):
+    def _mla_parts(self, x, past_kv, past_len):
         B, T, _ = x.size()
         q = self.q_proj(x).view(B, T, self.n_head,
                                 self.head_dim).transpose(1, 2)
@@ -150,10 +150,13 @@ class CausalSelfAttention(nn.Module):
             (self.kv_rank, self.rope_dim), dim=-1)
         latent = self.kv_norm(latent)
         k_rope = self.rope(k_rope.unsqueeze(1), offset=past_len)
-        if past_kv is not None:
-            past_latent, past_k_rope = past_kv
-            latent = torch.cat((past_latent, latent), dim=-2)
-            k_rope = torch.cat((past_k_rope, k_rope), dim=-2)
+        latent = append_kv(past_kv, 0, latent, past_len)
+        k_rope = append_kv(past_kv, 1, k_rope, past_len)
+        return q_cont, q_rope, latent, k_rope
+
+    def _mla_qkv(self, x, past_kv, past_len, use_cache):
+        B = x.size(0)
+        q_cont, q_rope, latent, k_rope = self._mla_parts(x, past_kv, past_len)
         new_cache = (latent, k_rope) if use_cache else None
         S = latent.size(-2)
         kv = self.kv_up(latent).reshape(B, S, self.n_head, -1).transpose(1, 2)
@@ -162,13 +165,27 @@ class CausalSelfAttention(nn.Module):
         k = torch.cat((k_cont, k_rope.expand(-1, self.n_head, -1, -1)), dim=-1)
         return q, k, v, new_cache
 
+    def _latent_decode(self, x, cache, offset, dsa_sparse):
+        q, q_rope, latent, k_rope = self._mla_parts(x, cache, offset)
+        if self.use_dsa:
+            scores, _ = self.indexer(x, cache, offset)
+            if dsa_sparse and scores.size(-1) > self.topk:
+                ids = stable_topk(scores[:, 0], self.topk)
+                latent = latent.gather(1, ids.unsqueeze(-1).expand(-1, -1, self.kv_rank))
+                k_rope = k_rope.gather(2, ids[:, None, :, None].expand(-1, 1, -1, self.rope_dim))
+        weights = self.kv_up.weight.view(self.n_head, -1, self.kv_rank)
+        wk, wv = weights.split((self.cont_dim, self.head_dim), dim=1)
+        scores = (q @ wk) @ latent[:, None].transpose(-2, -1)
+        scores = scores + q_rope @ k_rope.transpose(-2, -1)
+        probs = (scores.float() * self.head_dim**-0.5).softmax(-1).to(latent.dtype)
+        y = (probs @ latent[:, None]) @ wv.transpose(-2, -1)
+        return self.c_proj(y.reshape_as(x)), cache, x.new_zeros((), dtype=torch.float32)
+
     def _dsa_attention(self, x, past_kv, use_cache, dsa_sparse, return_aux_loss):
         B, T, C = x.size()
-        past_len = 0 if past_kv is None else past_kv[0].size(-2)
-        mla_past = None if past_kv is None else past_kv[:2]
-        index_past = None if past_kv is None else past_kv[2]
-        q, k, v, mla_cache = self._mla_qkv(x, mla_past, past_len, use_cache)
-        scores, index_k = self.indexer(x, past_key=index_past, offset=past_len)
+        past_len = past_kv[0].size(-2) if past_kv else 0
+        q, k, v, mla_cache = self._mla_qkv(x, past_kv, past_len, use_cache)
+        scores, index_k = self.indexer(x, past_kv, past_len)
         S = k.size(-2)
         q_pos = past_len+torch.arange(T, device=x.device)
         k_pos = torch.arange(S, device=x.device)
@@ -215,11 +232,14 @@ class CausalSelfAttention(nn.Module):
         return y, new_cache, aux_loss
 
     def forward(self, x, past_kv=None, use_cache=False, dsa_sparse=True, return_aux_loss=False):
+        if (self.use_mla and isinstance(past_kv, LayerCache) and past_kv.absorb
+                and past_kv and x.size(1) == 1 and not return_aux_loss):
+            return self._latent_decode(x, past_kv, past_kv[0].size(-2), dsa_sparse)
         if self.use_dsa:
             return self._dsa_attention(
                 x, past_kv, use_cache, dsa_sparse, return_aux_loss)
         B, T, C = x.size()
-        past_len = 0 if past_kv is None else past_kv[0].size(-2)
+        past_len = past_kv[0].size(-2) if past_kv else 0
         if self.use_mla:
             q, k, v, new_cache = self._mla_qkv(x, past_kv, past_len, use_cache)
         else:
@@ -231,10 +251,8 @@ class CausalSelfAttention(nn.Module):
             if self.rope is not None:
                 q = self.rope(q, offset=past_len)
                 k = self.rope(k, offset=past_len)
-            if past_kv is not None:
-                past_k, past_v = past_kv
-                k = torch.cat((past_k, k), dim=-2)
-                v = torch.cat((past_v, v), dim=-2)
+            k = append_kv(past_kv, 0, k, past_len)
+            v = append_kv(past_kv, 1, v, past_len)
             new_cache = (k, v) if use_cache else None
         if past_len == 0:
             y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
@@ -454,7 +472,13 @@ class GPT(nn.Module):
         elif isinstance(module, nn.Embedding):
             torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
-    def forward(self, idx, targets=None, past_kv=None, use_cache=False, dsa_sparse=True, return_aux_loss=False, return_moe_stats=False):
+    def static_cache(self, capacity, absorb=True):
+        if not 0 < capacity <= self.config.block_size:
+            raise ValueError("Invalid cache capacity")
+        return [LayerCache(capacity, absorb) for _ in self.transformer.h]
+
+    def forward(self, idx, targets=None, past_kv=None, use_cache=False, dsa_sparse=True,
+                return_aux_loss=False, return_moe_stats=False, last_only=False):
         B, T = idx.size()
         n_layers = len(self.transformer.h)
         if past_kv is None:
@@ -462,8 +486,10 @@ class GPT(nn.Module):
         else:
             assert len(past_kv) == n_layers
 
+        if isinstance(past_kv[0], LayerCache) and (not use_cache or torch.is_grad_enabled()):
+            raise ValueError("Static cache requires use_cache=True and gradients disabled")
         past_lengths = [
-            0 if cache is None else cache[0].size(-2)
+            0 if not cache else cache[0].size(-2)
             for cache in past_kv
         ]
         assert len(set(past_lengths)) == 1
@@ -487,7 +513,12 @@ class GPT(nn.Module):
                 moe_losses.append(layer_balance)
                 moe_counts.append(layer_counts)
             if use_cache:
-                new_past_kv.append(layer_cache)
+                previous = past_kv[layer_idx]
+                new_past_kv.append(previous if isinstance(previous, LayerCache) else layer_cache)
+        if last_only:
+            if targets is not None:
+                raise ValueError("last_only requires inference without targets")
+            x = x[:, -1:]
         x = self.transformer.ln_f(x)
         logits = self.lm_head(x)
         loss = None
