@@ -325,29 +325,27 @@ class MoE(nn.Module):
         direction = (loads.mean()-loads).sign()
         self.router_bias.add_(direction, alpha=rate)
 
+    def route(self, flat):
+        with torch.autocast(device_type=flat.device.type, enabled=False):
+            scores = F.linear(flat.float(), self.router.weight.float()).sigmoid()
+            selection = scores if self.router_bias is None else scores + self.router_bias
+            ids = selection.topk(self.top_k, dim=-1).indices
+            weights = scores.gather(-1, ids)
+            return scores, ids, weights / weights.sum(-1, keepdim=True).clamp_min(1e-8)
+
     def forward(self, x, return_stats=False):
         flat = x.reshape(-1, x.size(-1))
-        with torch.autocast(device_type=x.device.type, enabled=False):
-            scores = F.linear(
-                flat.float(), self.router.weight.float()).sigmoid()
-            selection_scores = scores
-            if self.router_bias is not None:
-                selection_scores = scores+self.router_bias
-            expert_ids = selection_scores.topk(self.top_k, dim=-1).indices
-            weights = scores.gather(-1, expert_ids)
-            weights = weights / \
-                weights.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+        scores, expert_ids, weights = self.route(flat)
+        order = expert_ids.flatten().argsort()
+        tokens = order // self.top_k
+        sizes = torch.bincount(expert_ids.flatten(), minlength=len(self.experts)).tolist()
+        groups = flat.index_select(0, tokens).split(sizes)
+        values = torch.cat([expert(group) for expert, group in zip(self.experts, groups) if group.size(0)])
+        weighted = values.float() * weights.flatten().index_select(0, order).unsqueeze(1)
         out = torch.zeros_like(flat)
-        for expert_id, expert in enumerate(self.experts):
-            token_ids, slot_ids = torch.where(expert_ids == expert_id)
-            if token_ids.numel() == 0:
-                continue
-            expert_out = expert(flat[token_ids])
-            token_weights = weights[token_ids, slot_ids].unsqueeze(-1)
-            weighted_out = (expert_out.float()*token_weights).to(out.dtype)
-            out.index_add_(0, token_ids, weighted_out)
+        out.index_add_(0, tokens, weighted.to(flat.dtype))
         if self.shared_expert is not None:
-            out = out + self.shared_expert(flat).to(x.device)
+            out = out + self.shared_expert(flat)
 
         out = out.reshape_as(x)
         if not return_stats:
