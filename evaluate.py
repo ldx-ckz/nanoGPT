@@ -27,6 +27,7 @@ def main():
     parser.add_argument(
         "--precision", choices=("fp32", "bf16"), default="fp32")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--dense-dsa", action="store_true")
     args = parser.parse_args()
 
     device = torch.device(args.device)
@@ -52,6 +53,8 @@ def main():
     if saved_manifest is not None and saved_manifest != manifest_sha256:
         parser.error("Evaluation dataset manifest differs from checkpoint.")
     model = load_checkpoint_model(checkpoint, device)
+    if args.dense_dsa and model.config.attention != "dsa":
+        parser.error("--dense-dsa requires a DSA checkpoint")
     if not 1 <= args.seq_len <= model.config.block_size:
         parser.error("Require 1 <= seq-len <= checkpoint block_size.")
     completed_steps = checkpoint.get("completed_steps")
@@ -69,7 +72,7 @@ def main():
                 device_type=device.type, dtype=torch.bfloat16,
                 enabled=args.precision == "bf16",
             ):
-                logits, _, _ = model(x, dsa_sparse=True)
+                logits, _, _ = model(x, dsa_sparse=not args.dense_dsa)
             nll_sum += F.cross_entropy(logits[0].float(),
                                        targets, reduction="sum").item()
             evaluated_tokens += targets.numel()
@@ -79,6 +82,7 @@ def main():
         "checkpoint": str(args.checkpoint.resolve()),
         "attention": model.config.attention,
         "ffn": model.config.ffn,
+        "dsa_sparse": not args.dense_dsa if model.config.attention == "dsa" else None,
         "moe_balance": model.config.moe_balance if model.config.ffn != "dense" else None,
         "completed_steps": completed_steps,
         "trained_tokens": trained_tokens,

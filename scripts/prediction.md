@@ -64,41 +64,42 @@ Dataset selection is checked against checkpoint metadata where available. The
 network weights are determined by the checkpoint; changing --dataset does not
 turn one trained model into another. No dataset download is needed for inference.
 
-Both modes use eval(), inference_mode(), the same prompt/checkpoint, greedy
-decoding and a fixed generation length (including EOT if generated). Padded
-vocabulary rows above GPT-2 token ID 50256 are excluded. Prompt+generation must
-fit within the trained block_size (1024 by default); no sliding-cache extension
-is implemented. Generation is batch size one.
+Both modes run greedy decoding with gradients disabled. Only the final position
+enters the vocabulary projection. Generation excludes padded rows above ID 50256.
+Prompt and output together must fit the 1,024-token context.
 
-Each mode is warmed up, repeated three times, and order alternates. CUDA is
-synchronized around each timed forward/generation step. Tokenization, text
-decoding and logging occur outside measurement. FP32 is the CPU default and
-BF16 autocast the CUDA default; use --precision fp32 for an FP32 comparison.
+| CLI cache mode | History | Single-token decode |
+|---|---|---|
+| `static` (default) | Preallocated buffers | MLA absorbs the projections, DSA gathers selected latents |
+| `expanded` | Preallocated buffers | Expand compressed K/V, apply a full attention mask for DSA |
+| `dynamic` | Concatenate at each step | Expand compressed K/V as in the full forward pass |
 
-The default output is `<run>/prediction/`:
+Each invocation pairs the selected mode with an uncached run. Warmup and
+alternating order reduce startup bias. The command writes `summary.json`,
+`steps.jsonl` and `prediction_log.txt` under the run's `prediction/` directory.
+Use `--output-dir` to keep runs separate. Timings include greedy selection and
+step-level synchronization. TTFT includes prefill. Decode latency averages the
+remaining steps. The last generated token has yet to enter the cache.
 
-- `prediction_log.txt`: step timings, input/cache lengths, summaries and text.
-- `steps.jsonl`: raw per-step metrics for each repeat and cache mode.
-- `summary.json`: complete records, generated token IDs, text and median results.
+## Batch benchmark
 
-Key measurements: total tokens/s, time to first token (TTFT), average subsequent
-decode ms/token, total/decode speedup ratios, number of token positions processed,
-logical K/V tensor bytes and peak allocated CUDA memory (including model and
-temporaries). Cache length excludes the final generated token, which has not yet
-been fed back to the model. Logical cache bytes do not include backing-storage
-or allocator overhead. CPU peak CUDA memory is null.
+Run from the repository root with a prepared validation split and a checkpoint.
 
-The no-cache mode recomputes the complete prefix on each step; cache mode processes
-the prompt once then feeds only the newest token. Both use the existing model
-forward, including its LM head. This benchmark includes dynamic torch.cat cache
-growth and GPU synchronization overhead; it is not an optimized serving benchmark.
-Short sequences may show little benefit or even slow down. Speedup >1 indicates
-an actual measured benefit, not a guaranteed improvement.
+```bash
+python scripts/benchmark.py --checkpoint runs/model.pt --lengths 256 --batches 1 --steps 128 --precision bf16 --output runs/bench.jsonl
+python scripts/analyze.py --checkpoint runs/model.pt --output runs/analysis.json
+```
 
-`output_tokens_equal` reports whether all repeated greedy outputs match. Floating
-point differences, especially BF16 near tied logits, may change the chosen token;
-inspect this flag instead of assuming exact equality. KV-cache should change
-computation reuse, not improve model language quality.
+The default benchmark sweeps prefix lengths 32, 128, 256, 512 and 896 with
+batches 1, 2 and 4. It uses five repeats per mode, FP32 on CPU and both FP32
+and BF16 on CUDA. Use `--profile` for an operator table and a Chrome trace
+of up to eight generated tokens at the final setting. The `check` field
+compares logits for the same validation prefix with full and static-cache
+execution. `equal` compares complete greedy generations to the uncached run.
+Low-precision rounding can change the winning token when logits are close.
 
-Each invocation overwrites the three prediction log files in its output directory;
-use --output-dir to retain different prompts or benchmark settings.
+The analysis command measures routing on the first four validation windows
+of 1,024 tokens. For DSA it compares the final query's selections with
+head-averaged dense attention in each layer. For MoE it reports expert counts,
+load variation, entropy and router bias. FFN FLOPs count two operations per
+active linear weight per token, including the router.

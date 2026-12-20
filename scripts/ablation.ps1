@@ -16,7 +16,7 @@ if ($Run -and -not $IsLinux) {
 
 $repo = Split-Path -Parent $PSScriptRoot
 $python = 'python'
-if ($env:OS -eq 'Windows_NT') {
+if ($env:OS -eq 'Windows_NT' -and (Test-Path (Join-Path $repo '.venv/Scripts/python.exe'))) {
     $python = Join-Path $repo '.venv/Scripts/python.exe'
 }
 $trainer = Join-Path $repo 'GPT.py'
@@ -60,7 +60,7 @@ $commonArgs = @(
     '--seed', '1337',
     '--eval-interval', '100',
     '--val-batches', '20',
-    '--checkpoint-interval', '500'
+    '--checkpoint-interval', '1000'
 )
 
 Write-Host "DDP: $gpuCount GPUs, $batchSize sequences/GPU, $gradAccumSteps accumulation steps."

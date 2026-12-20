@@ -30,7 +30,7 @@ def synchronize(device):
         torch.cuda.synchronize(device)
 
 
-@torch.inference_mode()
+@torch.no_grad()
 def generate(model, prompt, new_tokens, use_cache, precision="fp32", cache_mode="static"):
     """Fixed-length greedy decoding; timings exclude tokenization and file I/O."""
     model.eval()
@@ -39,7 +39,8 @@ def generate(model, prompt, new_tokens, use_cache, precision="fp32", cache_mode=
         raise ValueError("Use nonempty prompts [batch, prompt_tokens]")
     if new_tokens < 1 or prompt.shape[1] + new_tokens > model.config.block_size:
         raise ValueError("Prompt plus new tokens must fit model block_size")
-    sequence = prompt.clone()
+    sequence = prompt.new_empty(prompt.size(0), prompt.size(1) + new_tokens)
+    sequence[:, :prompt.size(1)] = prompt
     cache = None
     if use_cache and cache_mode != "dynamic":
         cache = model.static_cache(prompt.size(1)+new_tokens-1, absorb=cache_mode == "static")
@@ -48,24 +49,18 @@ def generate(model, prompt, new_tokens, use_cache, precision="fp32", cache_mode=
         torch.cuda.reset_peak_memory_stats(device)
     synchronize(device)
     started = time.perf_counter()
-    for step in range(new_tokens):
-        inputs = sequence[:, -
-                          1:] if use_cache and step else sequence
-        t0 = time.perf_counter()
-        with torch.autocast(device_type=device.type, dtype=torch.bfloat16,
-                            enabled=precision == "bf16"):
-            logits, _, cache = model(inputs, past_kv=cache if use_cache else None,
-                                     use_cache=use_cache, last_only=True)
-        # The padded training vocabulary has extra rows without GPT-2 token IDs.
-        next_token = logits[:, -1,
-                            :min(50257, model.config.vocab_size)].argmax(-1, keepdim=True)
-        sequence = torch.cat((sequence, next_token), dim=1)
-        synchronize(device)
-        elapsed = time.perf_counter() - t0
-        steps.append({"step": step + 1, "phase": "prefill" if step == 0 else "decode",
-                      "context_tokens": sequence.shape[1] - 1,
-                      "forward_tokens": inputs.shape[1], "seconds": elapsed,
-                      "cached_tokens": cache[0][0].shape[-2] if cache else 0})
+    with torch.autocast(device.type, torch.bfloat16, enabled=precision == "bf16"):
+        for step in range(new_tokens):
+            end = prompt.size(1) + step
+            inputs = sequence[:, end-1:end] if use_cache and step else sequence[:, :end]
+            t0 = time.perf_counter()
+            logits, _, cache = model(inputs, past_kv=cache, use_cache=use_cache, last_only=True)
+            sequence[:, end] = logits[:, -1, :50257].argmax(-1)
+            synchronize(device)
+            elapsed = time.perf_counter() - t0
+            steps.append({"step": step + 1, "phase": "prefill" if step == 0 else "decode",
+                          "context_tokens": end, "forward_tokens": inputs.shape[1], "seconds": elapsed,
+                          "cached_tokens": cache[0][0].shape[-2] if cache else 0})
     total = time.perf_counter() - started
     decode_seconds = sum(item["seconds"] for item in steps[1:])
     cache_bytes = sum(t.numel() * t.element_size()
