@@ -1,6 +1,8 @@
 from torch.distributed import init_process_group, destroy_process_group
 import argparse
 import hashlib
+import shutil
+from checkpoint import atomic_save, inference_state, prune_checkpoints
 from bisect import bisect_right
 import json
 import os
@@ -620,6 +622,8 @@ def parse_args():
     parser.add_argument("--eval-interval", type=int, default=100)
     parser.add_argument("--val-batches", type=int, default=20)
     parser.add_argument("--checkpoint-interval", type=int, default=500)
+    parser.add_argument("--keep-last", type=int, default=0)
+    parser.add_argument("--save-best", action="store_true")
     parser.add_argument("--output-dir", default="runs/wikitext103",
                         help="Run directory; logs and checkpoints are stored inside")
     parser.add_argument("--seed", type=int, default=1337)
@@ -631,6 +635,8 @@ def parse_args():
     parser.add_argument("--resume", type=str,
                         help="Resume training from a checkpoint.",)
     args = parser.parse_args()
+    if args.keep_last < 0:
+        parser.error("--keep-last must be nonnegative")
     if args.ffn == "dense" and args.moe_balance == "bias":
         parser.error("--moe-balance bias requires a MoE FFN")
     if not math.isfinite(args.moe_bias_update_rate) or args.moe_bias_update_rate < 0:
@@ -783,6 +789,7 @@ def main():
         weight_decay=0.1, learning_rate=max_lr, device=device)
 
     start_step = 0
+    best_val = math.inf
     if args.resume:
         checkpoint = torch.load(
             args.resume,
@@ -815,9 +822,10 @@ def main():
                 "moe_bias_update_rate" if args.moe_balance == "bias"
                 else "moe_balance_weight")
 
-        if getattr(args, balance_key) != saved_args.get(balance_key):
-            raise ValueError(
-                f"Resume setting differs from checkpoint: {balance_key}")
+            if getattr(args, balance_key) != saved_args.get(balance_key):
+                raise ValueError(
+                    f"Resume setting differs from checkpoint: {balance_key}")
+        best_val = checkpoint.get("best_val", math.inf)
         start_step = checkpoint["completed_steps"]
         if not 0 <= start_step < max_steps:
             raise ValueError(
@@ -842,7 +850,8 @@ def main():
     checkpoints_dir = run_dir / "checkpoints"
     os.makedirs(log_dir, exist_ok=True)
     os.makedirs(checkpoints_dir, exist_ok=True)
-    log_file = os.path.join(log_dir, f"log.txt")
+    log_file = log_dir / "log.txt"
+    metrics_file = log_dir / "metrics.jsonl"
     if master_process:
         (run_dir / "training_config.json").write_text(json.dumps(vars(args),
                                                                  indent=2), encoding="utf-8")
@@ -850,7 +859,14 @@ def main():
             f"dataset: {data_root.name}; train tokens: {train_loader.total_tokens:,}; val tokens: {val_loader.total_tokens:,}")
         print(
             f"planned updates: {max_steps}; planned training tokens: {max_steps * total_batch_size:,}")
-        log_path = Path(log_file)
+        print(f"Output: {run_dir.resolve()} ({shutil.disk_usage(run_dir).free / 2**30:.1f} GiB free)")
+        if args.resume and metrics_file.exists():
+            records = metrics_file.read_text(encoding="utf-8").splitlines()
+            records = [line for line in records if json.loads(line)["completed_steps"] <= start_step]
+            metrics_file.write_text("".join(line + "\n" for line in records), encoding="utf-8")
+        else:
+            metrics_file.write_text("", encoding="utf-8")
+        log_path = log_file
         if args.resume and log_path.is_file():
             lines = log_path.read_text(
                 encoding="utf-8").splitlines(keepends=True)
@@ -864,6 +880,7 @@ def main():
 
     for step in range(start_step, max_steps):
         t0 = time.time()
+        val_loss = None
         last_step = (step == max_steps-1)
         dsa_sparse = step >= args.dsa_warmup_steps
         if step % args.eval_interval == 0 or last_step:
@@ -883,6 +900,11 @@ def main():
             if ddp:
                 dist.all_reduce(val_loss_accum, op=dist.ReduceOp.AVG)
             if master_process:
+                val_loss = val_loss_accum.item()
+                if args.save_best and val_loss < best_val:
+                    best_val = val_loss
+                    atomic_save(inference_state(raw_model, args, manifest_sha256, step, val_loss),
+                                checkpoints_dir / "best.pt")
                 print(f"validation loss: {val_loss_accum.item():.4f}")
                 with open(log_file, "a") as f:
                     f.write(f"{step} val {val_loss_accum.item():.4f}\n")
@@ -944,6 +966,12 @@ def main():
         tokens_per_sec = tokens_processed / dt
         if master_process:
             print(f"step {step:5d} | loss: {loss_accum.item():.6f} | lr {lr:.4e} | norm: {norm:.4f} | dt: {dt*1000:.2f}ms | tok/sec: {tokens_per_sec:.2f} | index_kl: {index_loss_accum.item():.6f}")
+            record = dict(completed_steps=step+1, trained_tokens=(step+1)*total_batch_size,
+                          train_loss=loss_accum.item(), lr=lr, grad_norm=norm.item(),
+                          index_kl=index_loss_accum.item(), step_seconds=dt, tokens_per_second=tokens_per_sec,
+                          peak_allocated_bytes=torch.cuda.max_memory_allocated(device) if device_type == "cuda" else 0)
+            if val_loss is not None:
+                record.update(val_loss=val_loss, val_completed_steps=step)
             with open(log_file, "a") as f:
                 f.write(f"{step} train {loss_accum.item():.6f}\n")
                 f.write(f"{step} index_kl {index_loss_accum.item():.6f}\n")
@@ -956,11 +984,17 @@ def main():
                     f.write(
                         f"{step} moe_seq_load {moe_seq_load_accum.item():.6f}\n")
 
+                    record.update(moe_aux=moe_loss_accum.item(), moe_max_load=ratios.max().item(),
+                                  moe_seq_load=moe_seq_load_accum.item())
+            with metrics_file.open("a", encoding="utf-8") as file:
+                file.write(json.dumps(record, allow_nan=False) + "\n")
+
         if (step + 1) % args.checkpoint_interval == 0 or last_step:
             rng_states = collect_rng_states(device, ddp)
             if master_process:
                 checkpoints_path = checkpoints_dir / f"model_{step + 1:05d}.pt"
                 checkpoint = {
+                    'best_val': best_val,
                     'model': raw_model.state_dict(),
                     'config': asdict(raw_model.config),
                     'step': step,
@@ -973,9 +1007,9 @@ def main():
                     'rng_states': rng_states,
                     'world_size': ddp_world_size,
                 }
-                temporary_path = checkpoints_path.with_suffix(".pt.tmp")
-                torch.save(checkpoint, temporary_path)
-                os.replace(temporary_path, checkpoints_path)
+                atomic_save(checkpoint, checkpoints_path)
+                if args.keep_last:
+                    prune_checkpoints(checkpoints_dir, args.keep_last, step+1)
                 print(f"saved checkpoint: {checkpoints_path}")
 
     if device_type == "cuda":

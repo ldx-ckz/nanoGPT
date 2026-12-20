@@ -48,3 +48,6 @@ Thumbs.db
 *.zip
 *.tar
 *.tar.gz
+
+.conda/
+*.pt.tmp
