@@ -115,15 +115,12 @@ See the [completed experiment report](../results/wikitext-103-seed1337/README.md
 | Group | `--attention` | Architecture |
 | --- | --- | --- |
 | A | `gpt2` | GPT-2 with learned absolute positions, LayerNorm and GELU |
-| B | `mha` | Current RMSNorm, SwiGLU and RoPE backbone with MHA |
-| C | `mla` | Current backbone with MLA |
-| D | `dsa` | Current backbone with MLA and DSA |
+| B | `mha` | RMSNorm, SwiGLU and RoPE backbone with MHA |
+| C | `mla` | B backbone with MLA |
+| D | `dsa` | B backbone with MLA and DSA |
 
-A follows this repository's `GPT-2.py` at
-[`9de41b7`](https://github.com/ldx-ckz/nanoGPT/commit/9de41b75b4c2562d0b1e06aef8d11bc3312e5dfa),
-the WikiText-103 version before the normalization, FFN and RoPE changes.
-The architecture follows [Karpathy's `6104ab1`](https://github.com/karpathy/build-nanogpt/blob/6104ab1b53920f6e2159749676073ff7d815c1fa/train_gpt2.py).
-Run all four groups through the current `GPT.py` from random initialization.
+Group A follows [Karpathy's `6104ab1`](https://github.com/karpathy/build-nanogpt/blob/6104ab1b53920f6e2159749676073ff7d815c1fa/train_gpt2.py).
+Train all four groups through `GPT.py` from random initialization.
 D's 153 dense warmup updates count toward the same training budget.
 
 Use the same prepared WikiText-103 shards and GPT-2 BPE across all groups.
@@ -145,8 +142,7 @@ From the repo root, preview the commands with PowerShell:
 ```
 
 On the Linux server, activate the project's Python environment and use PowerShell
-7 (`pwsh`). Once the experiment preparation is complete, launch one group at a
-time from the repository root:
+7 (`pwsh`). Launch one group at a time from the repository root:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 pwsh -NoProfile -File scripts/ablation.ps1 -Group A -Run
@@ -164,8 +160,7 @@ CUDA_VISIBLE_DEVICES=0,1 pwsh -NoProfile -File scripts/ablation.ps1 -Group A \
 ```
 
 Omit `-Run` to preview. Logs are retained through the restored update, and
-later entries are replayed. A single-process checkpoint with the older
-top-level RNG fields can still resume on one process. Dual-GPU resume
+later entries are replayed. Dual-GPU resume
 requires a checkpoint containing both ranks' RNG states.
 
 ### Final checkpoint evaluation
@@ -190,7 +185,8 @@ The evaluator follows the shard order in `manifest.json` and scores all
 next-token targets in non-overlapping input windows, including the final short
 window. Context resets at each window. The mean cross-entropy is weighted by
 the number of tokens and perplexity is its exponential. This is GPT-2 BPE
-token-level perplexity over the model's full output vocabulary. D uses sparse\nattention. Add `--dense-dsa` to evaluate the same D weights with all causal keys. With the current shards, the expected target counts are 247,475
+token-level perplexity over the model's full output vocabulary. D uses sparse
+attention. Add `--dense-dsa` to evaluate the same D weights with all causal keys. With the current shards, the expected target counts are 247,475
 for validation and 283,487 for test. Compare manifest hashes, evaluated token
 counts, sequence lengths and precision across reports before comparing scores.
 
